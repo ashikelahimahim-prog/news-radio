@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import news_reader as nr
 
 COUNT = int(os.environ.get("HEADLINES_PER_SOURCE", "8"))
+ECO_COUNT = int(os.environ.get("ECONOMY_ARTICLES", "6"))
 MAX_CHARS = int(os.environ.get("MAX_ARTICLE_CHARS", "7000"))
 OUT = "site"
 DHAKA = timezone(timedelta(hours=6))
@@ -26,17 +27,25 @@ def main():
         os.makedirs(os.path.join(OUT, lang), exist_ok=True)
 
     # 1. Headlines
-    bundle_en = [(k, nr.fetch(k, COUNT)) for k in ("tbs", "reuters")]
+    bundle_en = [(k, nr.fetch(k, n)) for k, n in
+                 (("tbs", COUNT), ("tbs_eco", ECO_COUNT), ("reuters", COUNT))]
+    seen = set()
+    for _, items in bundle_en:            # drop economy stories already in top news
+        items[:] = [i for i in items if i["link"] not in seen and not seen.add(i["link"])]
     if not any(items for _, items in bundle_en):
         raise SystemExit("Nothing fetched")
 
-    # 2. Full TBS articles
+    # 2. Full TBS articles (top news, then economy)
     articles = []
-    for item in dict(bundle_en).get("tbs", []):
-        print("→ Article:", item["title"][:70])
-        body = nr.fetch_article(item["link"], MAX_CHARS)
-        if body:
-            articles.append({"title": item["title"], "link": item["link"], "body": body})
+    for key, items in bundle_en:
+        if not key.startswith("tbs"):
+            continue
+        for item in items:
+            print("→ Article:", item["title"][:70])
+            body = nr.fetch_article(item["link"], MAX_CHARS)
+            if body:
+                articles.append({"title": item["title"], "link": item["link"],
+                                 "body": body, "src": key})
     print(f"  {len(articles)} full articles")
 
     # 3. Bangla versions
@@ -51,21 +60,22 @@ def main():
         if body is None:
             print("  ! keeping English text for:", a["title"][:60])
             body = a["body"]
-        articles_bn.append({"title": t, "link": a["link"], "body": body})
+        articles_bn.append({"title": t, "link": a["link"], "body": body, "src": a["src"]})
 
     # 4. Audio + track lists
     tracks = {}
     for lang, bundle, arts in (("en", bundle_en, articles), ("bn", bundle_bn, articles_bn)):
         brief = nr.build_script(bundle, lang, with_summary=False)
         lst = [{"t": "আজকের শিরোনাম" if lang == "bn" else "Headline briefing",
-                "s": "TBS · Reuters", "f": f"{lang}/00.mp3", "m": minutes(brief, lang), "u": ""}]
+                "s": "TBS · Reuters", "g": "brief", "f": f"{lang}/00.mp3", "m": minutes(brief, lang), "u": ""}]
         nr.synthesize(brief, lang, os.path.join(OUT, lang, "00.mp3"))
         for n, a in enumerate(arts, 1):
             text = a["title"].rstrip(".।") + ("।\n" if lang == "bn" else ".\n") + a["body"]
             f = f"{lang}/{n:02d}.mp3"
             print(f"→ Voice {lang} {n}/{len(arts)}")
             nr.synthesize(text, lang, os.path.join(OUT, f))
-            lst.append({"t": a["title"], "s": nr.SOURCES["tbs"]["name_bn" if lang == "bn" else "name"],
+            lst.append({"t": a["title"], "s": nr.SOURCES[a["src"]]["name_bn" if lang == "bn" else "name"],
+                        "g": a["src"],
                         "f": f, "m": minutes(text, lang), "u": a["link"]})
         tracks[lang] = lst
 
@@ -74,7 +84,7 @@ def main():
     data = {
         "ver": stamp.strftime("%Y%m%d%H%M"),
         "updated": stamp.strftime("%a %d %b, %I:%M %p").replace(" 0", " "),
-        "refresh": f"https://github.com/{repo}/actions/workflows/news.yml" if repo else "",
+        "repo": repo,
         "reuters": [{"t": i["title"], "u": i["link"]} for k, items in bundle_en
                     if k == "reuters" for i in items],
         "tracks": tracks,
@@ -130,10 +140,33 @@ h3{font-size:14px;color:var(--acc);margin:30px 0 4px}
 .btns .pp{background:var(--acc);color:#fff;width:54px;height:54px}
 svg{width:24px;height:24px;fill:currentColor}
 .rate{border:1px solid var(--line);background:none;color:var(--ink);border-radius:16px;padding:5px 10px;font-size:13px;width:86px}
+.gh{font-size:14px;color:var(--acc);margin:26px 0 2px;font-weight:700}
+.st{margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--card);font-size:14px}
+.st a{color:var(--acc)}
+.sheet{margin-top:12px;padding:16px;border-radius:14px;background:var(--card);font-size:14px}
+.sheet ol{list-style:decimal;padding-left:20px;margin:8px 0}.sheet li{padding:2px 0}
+.sheet a{color:var(--acc)}
+.sheet input{width:100%;font-size:16px;padding:11px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);margin:8px 0}
+.sheet .row{display:flex;gap:8px}.sheet button{flex:1;padding:11px;border-radius:10px;border:0;font:600 15px 'Instrument Sans',sans-serif}
+#save{background:var(--acc);color:#fff}#cancel{background:var(--line);color:var(--ink)}
 [hidden]{display:none}
 </style></head><body><main>
 <h1>News Radio</h1>
 <div class="meta"><span id="upd"></span><a id="ref" href="#">Refresh now ↻</a></div>
+<div class="st" id="st" hidden></div>
+<div class="sheet" id="sheet" hidden>
+ <b>One-time setup for Refresh</b>
+ <ol>
+  <li>Open <a id="tklink" href="https://github.com/settings/personal-access-tokens/new" rel="noopener">GitHub → new fine-grained token</a></li>
+  <li>Name: <i>news-radio</i>. Expiration: 1 year</li>
+  <li>Repository access: <b>Only select repositories</b> → news-radio</li>
+  <li>Permissions → Repository → <b>Actions: Read and write</b></li>
+  <li>Generate token, copy it, paste below</li>
+ </ol>
+ <input id="tok" type="password" autocomplete="off" placeholder="github_pat_…">
+ <div class="row"><button id="cancel">Cancel</button><button id="save">Save &amp; refresh</button></div>
+ <small>Saved only in this phone's browser.</small>
+</div>
 <div class="tabs"><button id="t-en">English</button><button id="t-bn" class="bn">বাংলা</button></div>
 <button class="all" id="all">▶ Play all</button>
 <ol id="list"></ol>
@@ -162,7 +195,44 @@ const RATES=[1,1.25,1.5,0.9];let ri=0;
 let lang='en',cur=-1;
 try{lang=localStorage.getItem('lang')||'en'}catch(e){}
 $('upd').textContent='TBS · Reuters — updated '+D.updated;
-if(D.refresh)$('ref').href=D.refresh;else $('ref').hidden=true;
+if(!D.repo)$('ref').hidden=true;
+let tok='';try{tok=localStorage.getItem('ghtok')||''}catch(e){}
+const API='https://api.github.com/repos/'+D.repo+'/actions';
+const H=()=>({Authorization:'Bearer '+tok,Accept:'application/vnd.github+json'});
+function status(msg,link){const st=$('st');st.hidden=false;st.textContent=msg;
+ if(link){st.append(' ');const l=document.createElement('a');l.href='https://github.com/'+D.repo+'/actions';l.rel='noopener';l.textContent='Open Actions';st.append(l)}}
+$('ref').onclick=e=>{e.preventDefault();if(!tok){$('sheet').hidden=false;$('tok').focus();return}dispatch()};
+$('cancel').onclick=()=>{$('sheet').hidden=true};
+$('save').onclick=()=>{tok=$('tok').value.trim();if(!tok)return;try{localStorage.setItem('ghtok',tok)}catch(e){}$('sheet').hidden=true;dispatch()};
+let busy=false;
+async function dispatch(){
+ if(busy)return;busy=true;status('Starting update…');
+ const t0=Date.now()-60000;
+ try{
+  const r=await fetch(API+'/workflows/news.yml/dispatches',{method:'POST',headers:H(),body:JSON.stringify({ref:'main'})});
+  if([401,403,404].includes(r.status)){busy=false;tok='';try{localStorage.removeItem('ghtok')}catch(e){}
+   status('Token not accepted ('+r.status+'). Please set it up again.');$('sheet').hidden=false;return}
+  if(!r.ok){busy=false;status('Could not start the update ('+r.status+').',true);return}
+ }catch(e){busy=false;status('No connection — try again.');return}
+ poll(t0,Date.now());
+}
+async function poll(t0,start){
+ const mins=Math.floor((Date.now()-start)/60000);
+ try{
+  const r=await fetch(API+'/runs?event=workflow_dispatch&per_page=5',{headers:H(),cache:'no-store'});
+  const j=await r.json();
+  const run=(j.workflow_runs||[]).find(x=>Date.parse(x.created_at)>=t0);
+  if(run&&run.status==='completed'){
+   busy=false;
+   if(run.conclusion==='success'){status('New news is ready — reloading…');setTimeout(()=>location.replace(location.pathname+'?r='+Date.now()),20000)}
+   else status('The update failed.',true);
+   return;
+  }
+  status('Updating… '+mins+' min so far (usually 5–10). You can keep listening.');
+ }catch(e){status('Updating… (checking again shortly)')}
+ if(Date.now()-start>25*60000){busy=false;status('Taking unusually long.',true);return}
+ setTimeout(()=>poll(t0,start),20000);
+}
 const fmt=s=>isFinite(s)?Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'):'0:00';
 const T=()=>D.tracks[lang]||[];
 function li(text,cls){const e=document.createElement(cls||'span');e.textContent=text;return e}
@@ -172,6 +242,8 @@ function render(){
  $('all').textContent=lang==='bn'?'▶ সব শুনুন':'▶ Play all';
  const ol=$('list');ol.textContent='';
  T().forEach((t,i)=>{
+  const G={tbs:lang==='bn'?'শীর্ষ সংবাদ':'Top news',tbs_eco:lang==='bn'?'অর্থনীতি':'Economy'};
+  if(G[t.g]&&(i===0||T()[i-1].g!==t.g)){const h=document.createElement('li');h.className='gh';h.textContent=G[t.g];ol.appendChild(h)}
   const r=document.createElement('li');r.className='tr'+(i===cur?' on':'');
   r.appendChild(li(i===0?'★':String(i),'span')).className='n';
   const x=document.createElement('div');x.className='x';x.appendChild(li(t.t,'b'));

@@ -7,7 +7,7 @@ Usage:
     python news_reader.py                       # interactive prompts
     python news_reader.py -s tbs -l bn          # TBS headlines in Bangla
     python news_reader.py -s reuters -l en -n 8 # 8 Reuters headlines in English
-    python news_reader.py -s both -l bn --summary --no-play
+    python news_reader.py -s all -l bn --summary --no-play
 
 Install:
     pip install requests edge-tts deep-translator
@@ -46,6 +46,14 @@ SOURCES = {
                   "https://tbsnews.net/top-news/rss.xml"],
         "home": "https://www.tbsnews.net/",
         "gnews_site": "tbsnews.net",
+    },
+    "tbs_eco": {
+        "name": "TBS Economy",
+        "name_bn": "টিবিএস অর্থনীতি",
+        "feeds": ["https://www.tbsnews.net/economy/rss.xml",
+                  "https://tbsnews.net/economy/rss.xml"],
+        "home": "https://www.tbsnews.net/economy",
+        "gnews_site": "tbsnews.net/economy",
     },
     "reuters": {
         "name": "Reuters",
@@ -132,7 +140,7 @@ def fetch(source_key, count):
         except Exception as e:
             errors.append(f"homepage: {e}")
     try:
-        suffix = "The Business Standard" if source_key == "tbs" else "Reuters"
+        suffix = "The Business Standard" if source_key.startswith("tbs") else "Reuters"
         items = google_news(src["gnews_site"], suffix)
         if items:
             return items[:count]
@@ -330,7 +338,7 @@ def ask(prompt, options, default):
 
 def main():
     p = argparse.ArgumentParser(description="Read TBS / Reuters headlines aloud.")
-    p.add_argument("-s", "--source", choices=["tbs", "reuters", "both"])
+    p.add_argument("-s", "--source", choices=["tbs", "economy", "reuters", "all"])
     p.add_argument("-l", "--lang", choices=["en", "bn"])
     p.add_argument("-n", "--count", type=int, default=10, help="headlines per source")
     p.add_argument("--summary", action="store_true", help="also read the standfirst (TBS)")
@@ -339,11 +347,11 @@ def main():
     a = p.parse_args()
 
     if not a.source:
-        a.source = ask("Source", ["tbs", "reuters", "both"], "both")
+        a.source = ask("Source", ["tbs", "economy", "reuters", "all"], "all")
     if not a.lang:
         a.lang = ask("Language", ["en", "bn"], "en")
 
-    keys = ["tbs", "reuters"] if a.source == "both" else [a.source]
+    keys = {"all": ["tbs", "tbs_eco", "reuters"], "economy": ["tbs_eco"]}.get(a.source, [a.source])
     bundle = []
     for k in keys:
         print(f"→ Fetching {SOURCES[k]['name']}…")
