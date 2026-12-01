@@ -142,6 +142,41 @@ def fetch(source_key, count):
     return []
 
 
+# ─────────────────────────── Full articles ──────────────────────────
+
+_JUNK = re.compile(r"(^Photo:|^File photo|^Infographic|^Read more|^Also read|"
+                   r"^Follow us|^Subscribe|^Click here|^Representational image)", re.I)
+
+
+def fetch_article(url, max_chars=7000):
+    """Return the article body as clean paragraphs ('' if it can't be read)."""
+    if not url.startswith("https://") or "news.google.com" in url:
+        return ""
+    try:
+        page = _get(url).decode("utf-8", "ignore")
+    except Exception as e:
+        print(f"  ! article fetch failed: {e}")
+        return ""
+    text = ""
+    try:
+        import trafilatura
+        text = trafilatura.extract(page, include_comments=False, include_tables=False,
+                                   favor_precision=True) or ""
+    except ImportError:
+        pass
+    if len(text) < 300:  # fallback: plain <p> tags
+        paras = [_clean(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.S | re.I)]
+        text = "\n".join(p for p in paras if len(p) > 60)
+    paras = [p.strip() for p in text.split("\n") if len(p.strip()) > 40 and not _JUNK.match(p.strip())]
+    out, total = [], 0
+    for p in paras:
+        if total + len(p) > max_chars:
+            break
+        out.append(p)
+        total += len(p)
+    return "\n".join(out)
+
+
 # ──────────────────────────── Translation ───────────────────────────
 
 def _gtx(text):
@@ -181,6 +216,37 @@ def translate_bn(texts):
 
     print("  ! Bangla translation unavailable — keeping English headlines.")
     return list(texts)
+
+
+def translate_long_bn(text, chunk=4000):
+    """Translate a long article in paragraph-aligned chunks. Returns None on failure."""
+    paras, chunks, cur = text.split("\n"), [], ""
+    for p in paras:
+        if cur and len(cur) + len(p) + 1 > chunk:
+            chunks.append(cur)
+            cur = p
+        else:
+            cur = f"{cur}\n{p}" if cur else p
+    if cur:
+        chunks.append(cur)
+    out = []
+    for c in chunks:
+        done = None
+        for attempt in range(4):
+            for engine in (_gtx, _deep):
+                try:
+                    done = engine(c)
+                    break
+                except Exception as e:
+                    print(f"  ! translate chunk ({engine.__name__}) attempt {attempt + 1}: {e}")
+            if done:
+                break
+            time.sleep(5 * (attempt + 1))
+        if not done:
+            return None
+        out.append(done)
+        time.sleep(1.5)
+    return "\n".join(out)
 
 
 # ───────────────────────────── Script ───────────────────────────────

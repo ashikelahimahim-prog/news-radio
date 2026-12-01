@@ -2,3 +2,4 @@ requests
 edge-tts
 deep-translator
 gTTS
+trafilatura
