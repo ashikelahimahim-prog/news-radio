@@ -22,6 +22,7 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -143,30 +144,43 @@ def fetch(source_key, count):
 
 # ──────────────────────────── Translation ───────────────────────────
 
+def _gtx(text):
+    r = requests.post(
+        "https://translate.googleapis.com/translate_a/single",
+        params={"client": "gtx", "sl": "en", "tl": "bn", "dt": "t"},
+        data={"q": text}, headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    return "".join(seg[0] for seg in r.json()[0] if seg[0])
+
+
+def _deep(text):
+    from deep_translator import GoogleTranslator
+    return GoogleTranslator(source="en", target="bn").translate(text)
+
+
 def translate_bn(texts):
-    """Translate a list of strings to Bangla. Uses deep-translator if present."""
-    if not texts:
+    """Translate a list of strings to Bangla in ONE request (avoids rate limits).
+    Retries with back-off; if translation is unavailable, keeps English instead of failing."""
+    idx = [n for n, t in enumerate(texts) if t]
+    if not idx:
         return texts
-    try:
-        from deep_translator import GoogleTranslator
-        tr = GoogleTranslator(source="en", target="bn")
-        return [tr.translate(t) if t else t for t in texts]
-    except ImportError:
-        pass
-    out = []
-    for t in texts:
-        if not t:
-            out.append(t)
-            continue
-        try:
-            r = requests.get(
-                "https://translate.googleapis.com/translate_a/single",
-                params={"client": "gtx", "sl": "en", "tl": "bn", "dt": "t", "q": t},
-                headers=HEADERS, timeout=TIMEOUT)
-            out.append("".join(seg[0] for seg in r.json()[0] if seg[0]))
-        except Exception:
-            out.append(t)
-    return out
+    joined = "\n".join(texts[n].replace("\n", " ") for n in idx)
+
+    for attempt in range(4):
+        for engine in (_gtx, _deep):
+            try:
+                parts = [p.strip() for p in engine(joined).split("\n")]
+                if len(parts) == len(idx):
+                    out = list(texts)
+                    for n, p in zip(idx, parts):
+                        out[n] = p or texts[n]
+                    return out
+            except Exception as e:
+                print(f"  ! translate ({engine.__name__}) attempt {attempt + 1}: {e}")
+        time.sleep(5 * (attempt + 1))
+
+    print("  ! Bangla translation unavailable — keeping English headlines.")
+    return list(texts)
 
 
 # ───────────────────────────── Script ───────────────────────────────
