@@ -178,7 +178,7 @@ function renderHome(){
 function tracks(id){const d=data[id];return d?(d.tracks[lang]||[]):[]}
 function renderFeed(){
  const id=view,I=index[id];if(!I)return;const d=data[id];
- $('back').textContent=T().back;$('ref').textContent=T().ref;$('all').textContent=T().all;
+ $('back').textContent=T().back;$('ref').textContent=T().ref;$('ref').hidden=!OWNER();$('all').textContent=T().all;
  $('fO').textContent=nm(I.o,'name');$('fS').textContent=nm(I.f,'section');
  const m=d?mins(d.updated):null;$('fU').textContent=m==null?T().never:T().upd+T().ago(m);
  const ol=$('list');ol.textContent='';$('all').hidden=!d;
@@ -226,28 +226,44 @@ const API='https://api.github.com/repos/'+REPO+'/actions';
 const H=()=>({Authorization:'Bearer '+tok,Accept:'application/vnd.github+json'});
 function status(msg,link){const st=$('st');st.hidden=false;st.textContent=msg;
  if(link){st.append(' ');const l=el('a',null,'Open Actions');l.href='https://github.com/'+REPO+'/actions';l.rel='noopener';st.append(l)}}
+const OWNER=()=>!!RELAY()||!!tok||/[?&]owner\b/.test(location.search);
 let busy=false;
-$('ref').onclick=()=>{if(!tok){$('sheet').hidden=false;$('tok').focus();return}refresh(view)};
+$('ref').onclick=()=>{if(!RELAY()&&!tok){$('sheet').hidden=false;$('tok').focus();return}refresh(view)};
 $('cancel').onclick=()=>{$('sheet').hidden=true};
 $('save').onclick=()=>{tok=$('tok').value.trim();if(!tok)return;store.set('ghtok',tok);$('sheet').hidden=true;refresh(view)};
+const RELAY=()=>(cat&&cat.relay&&/^https:\/\//.test(cat.relay))?cat.relay.replace(/\/$/,''):'';
+const msg=(en,bn)=>status(lang==='bn'?bn:en);
 async function refresh(id){
- if(busy||!id)return;busy=true;$('ref').disabled=true;status(lang==='bn'?'হালনাগাদ শুরু হচ্ছে…':'Starting update…');
- const before=data[id]&&data[id].updated,t0=Date.now()-60000;
+ if(busy||!id)return;busy=true;$('ref').disabled=true;msg('Starting update…','হালনাগাদ শুরু হচ্ছে…');
+ const before=data[id]&&data[id].updated,t0=Date.now()-60000,R=RELAY();
  try{
-  const r=await fetch(API+'/workflows/news.yml/dispatches',{method:'POST',headers:H(),body:JSON.stringify({ref:'main',inputs:{feed:id}})});
-  if([401,403,404].includes(r.status)){tok='';store.set('ghtok',null);done();status('Token not accepted ('+r.status+'). Please set it up again.');$('sheet').hidden=false;return}
-  if(!r.ok){done();status('Could not start the update ('+r.status+').',true);return}
- }catch(e){done();status('No connection — try again.');return}
+  if(R){
+   const r=await fetch(R+'/refresh?feed='+encodeURIComponent(id),{method:'POST'});
+   const j=await r.json().catch(()=>({}));
+   if(r.status===429){done();msg('Many updates are running right now — please try again in a few minutes.','এখন অনেক হালনাগাদ চলছে — কয়েক মিনিট পর আবার চেষ্টা করুন।');return}
+   if(!r.ok){done();msg('Could not start the update. Please try again later.','হালনাগাদ শুরু করা যায়নি। পরে আবার চেষ্টা করুন।');return}
+   if(j.already&&j.status==='completed'){
+    await loadFeed(id,true);done();loadCatalog();if(view===id)render();
+    msg('This source was updated in the last few minutes — you already have the latest news.','এই উৎসটি কয়েক মিনিট আগেই হালনাগাদ হয়েছে — সর্বশেষ খবরই আছে।');return}
+  }else{
+   const r=await fetch(API+'/workflows/news.yml/dispatches',{method:'POST',headers:H(),body:JSON.stringify({ref:'main',inputs:{feed:id}})});
+   if([401,403,404].includes(r.status)){tok='';store.set('ghtok',null);done();status('Token not accepted ('+r.status+'). Please set it up again.');$('sheet').hidden=false;return}
+   if(!r.ok){done();status('Could not start the update ('+r.status+').',true);return}
+  }
+ }catch(e){done();msg('No connection — try again.','সংযোগ নেই — আবার চেষ্টা করুন।');return}
  const start=Date.now();let k=0;
  const tick=async()=>{
   k++;const m=Math.floor((Date.now()-start)/60000);
   const d=await loadFeed(id,true);
-  if(d&&d.updated!==before){done();status(lang==='bn'?'নতুন খবর প্রস্তুত।':'Fresh news is ready.');loadCatalog();if(view===id)render();return}
-  if(k%3===0){try{const j=await (await fetch(API+'/runs?event=workflow_dispatch&per_page=5',{headers:H(),cache:'no-store'})).json();
-   const run=(j.workflow_runs||[]).find(x=>Date.parse(x.created_at)>=t0);
-   if(run&&run.status==='completed'&&run.conclusion!=='success'){done();status('The update failed.',true);return}}catch(e){}}
-  if(Date.now()-start>15*60000){done();status('Taking unusually long.',true);return}
-  status((lang==='bn'?'হালনাগাদ চলছে… ':'Updating… ')+(lang==='bn'?bnum(m)+' মিনিট (সাধারণত ৩–৫)':m+' min so far (usually 3–5). You can keep listening.'));
+  if(d&&d.updated!==before){done();msg('Fresh news is ready.','নতুন খবর প্রস্তুত।');loadCatalog();if(view===id)render();return}
+  if(k%3===0){try{
+   let run=null;
+   if(R){run=await (await fetch(R+'/status?feed='+encodeURIComponent(id),{cache:'no-store'})).json()}
+   else{const j=await (await fetch(API+'/runs?event=workflow_dispatch&per_page=5',{headers:H(),cache:'no-store'})).json();run=(j.workflow_runs||[]).find(x=>Date.parse(x.created_at)>=t0)}
+   if(run&&run.status==='completed'&&run.conclusion&&run.conclusion!=='success'){done();msg('The update failed. The previous news is still available.','হালনাগাদ ব্যর্থ হয়েছে। আগের খবর এখনো শোনা যাবে।');return}
+  }catch(e){}}
+  if(Date.now()-start>15*60000){done();msg('Taking unusually long — please check back later.','স্বাভাবিকের চেয়ে বেশি সময় লাগছে — পরে দেখুন।');return}
+  msg('Updating… '+m+' min so far (usually 3–5). You can keep listening.','হালনাগাদ চলছে… '+bnum(m)+' মিনিট (সাধারণত ৩–৫)। শুনতে থাকুন।');
   setTimeout(tick,20000);
  };
  setTimeout(tick,20000);

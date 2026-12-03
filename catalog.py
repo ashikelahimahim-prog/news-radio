@@ -31,8 +31,11 @@ def main(site):
                               "updated": upd, "stories": n})
             outlets.append({"id": oid, "name": oname, "name_bn": oname_bn, "feeds": feeds})
         groups.append({"id": gid, "name": gname, "name_bn": gname_bn, "outlets": outlets})
+    relay = ""
+    if os.path.exists("relay.txt"):          # Cloudflare Worker URL for public Refresh
+        relay = open("relay.txt", encoding="utf-8").read().strip()
     with open(os.path.join(site, "catalog.json"), "w", encoding="utf-8") as f:
-        json.dump({"groups": groups}, f, ensure_ascii=False)
+        json.dump({"groups": groups, "relay": relay}, f, ensure_ascii=False)
     print("catalog.json written")
 
 
