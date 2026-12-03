@@ -2,33 +2,81 @@ name: Update news
 
 on:
   schedule:
-    - cron: "0 0,3,6,9,12,15 * * *"
-  workflow_dispatch: {}
+    - cron: "5 0-17 * * *"
+  workflow_dispatch:
+    inputs:
+      feed:
+        description: "Feed id to refresh, or all"
+        required: false
+        default: "all"
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        feed: ${{ fromJSON((inputs.feed && inputs.feed != 'all') && format('["{0}"]', inputs.feed) || '["tbs-top","tbs-economy","tbs-business","dstar-top","dstar-economy","dstar-business","bb-top","bb-economy","bb-business","bbc-business","guardian-business","cnbc-economy"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
-      - run: python generate.py
-      - uses: actions/upload-pages-artifact@v3
+      - run: python build_feed.py ${{ matrix.feed }}
+      - uses: actions/upload-artifact@v4
         with:
-          path: site
-      - id: deploy
-        uses: actions/deploy-pages@v4
+          name: feed-${{ matrix.feed }}
+          path: out/${{ matrix.feed }}
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Get current site
+        run: |
+          git clone --depth 1 --branch gh-pages \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" site \
+          || (mkdir site && git -C site init -b gh-pages \
+              && git -C site remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git")
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: feed-*
+          path: dl
+      - name: Merge new feeds into site
+        run: |
+          shopt -s nullglob
+          for d in dl/feed-*; do
+            id="${d#dl/feed-}"
+            if [ -f "$d/feed.json" ]; then rm -rf "site/$id"; mv "$d" "site/$id"; echo "updated $id"; fi
+          done
+          cp src/index.html site/index.html
+          touch site/.nojekyll
+          pip install requests >/dev/null
+          cd src && python catalog.py ../site
+      - name: Push to gh-pages
+        run: |
+          cd site
+          git config user.name "news-radio-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan publish
+          git add -A
+          git commit -q -m "News update $(date -u +%FT%TZ)"
+          git push -f origin publish:gh-pages
