@@ -1,4 +1,5 @@
 name: Update news
+run-name: Update ${{ inputs.feed || 'all' }}
 
 on:
   schedule:
