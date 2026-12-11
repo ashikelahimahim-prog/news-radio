@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       feed:
-        description: "Feed id to refresh, or all"
+        description: "Section id to refresh, or all"
         required: false
         default: "all"
 
@@ -15,13 +15,32 @@ permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      feeds: ${{ steps.m.outputs.feeds }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - id: m
+        env:
+          FEED: ${{ inputs.feed || 'all' }}
+        run: echo "feeds=$(python news_reader.py --matrix "$FEED")" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
-        feed: ${{ fromJSON((inputs.feed && inputs.feed != 'all') && format('["{0}"]', inputs.feed) || '["tbs-top","tbs-economy","tbs-business","dstar-top","dstar-economy","dstar-business","bb-top","bb-economy","bb-business","bbc-business","guardian-business","cnbc-economy"]') }}
+        feed: ${{ fromJSON(needs.plan.outputs.feeds) }}
+    env:
+      SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,17 +80,10 @@ jobs:
         with:
           pattern: feed-*
           path: dl
-      - name: Merge new feeds into site
+      - name: Merge into site
         run: |
-          shopt -s nullglob
-          for d in dl/feed-*; do
-            id="${d#dl/feed-}"
-            if [ -f "$d/feed.json" ]; then rm -rf "site/$id"; mv "$d" "site/$id"; echo "updated $id"; fi
-          done
-          cp src/index.html site/index.html
-          touch site/.nojekyll
           pip install requests >/dev/null
-          cd src && python catalog.py ../site
+          cd src && python publish.py ../dl ../site
       - name: Push to gh-pages
         run: |
           cd site
