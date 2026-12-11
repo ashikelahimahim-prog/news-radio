@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# NEWS RADIO VERSION 3 (11 Dec 2026)
 """
 News Radio core: source map, fetching, freshness checks, full-article extraction, voice.
 
@@ -94,22 +95,27 @@ OUTLETS = [
                     prefix=r"^/business/economy/"),
             bn=dict(pages=[f"{DSB}/economy"], prefix=r"^/economy/")),
         sec("ds-banks", "Banks", "ব্যাংক", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/economy/banks"], prefix=r"^/business/economy/banks/"),
+            en=dict(pages=[f"{DS}/business/economy/banks"], rss=[f"{DS}/business/economy/banks/rss.xml"],
+                    prefix=r"^/business/economy/banks/"),
             bn=dict(pages=[f"{DSB}/economy/bank", f"{DSB}/economy", f"{DSB}/business"],
-                    prefix=r"^/economy/bank/")),
+                    rss=[f"{DSB}/economy/bank/rss.xml"], prefix=r"^/economy/bank/")),
         sec("ds-stocks", "Share market", "শেয়ারবাজার", parent="ds-business", stories=3, max_age=72,
             bn=dict(pages=[f"{DSB}/economy/share-market", f"{DSB}/economy", f"{DSB}/business"],
-                    prefix=r"^/economy/share-market/")),
+                    rss=[f"{DSB}/economy/share-market/rss.xml"], prefix=r"^/economy/share-market/")),
         sec("ds-global", "Global economy", "বিশ্ব অর্থনীতি", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/global-economy"], prefix=r"^/business/global-economy/"),
+            en=dict(pages=[f"{DS}/business/global-economy"], rss=[f"{DS}/business/global-economy/rss.xml"],
+                    prefix=r"^/business/global-economy/"),
             bn=dict(pages=[f"{DSB}/business/world-economy", f"{DSB}/business"],
                     prefix=r"^/business/world-economy/")),
         sec("ds-industries", "Industries", "শিল্প", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/industries"], prefix=r"^/business/industries/")),
+            en=dict(pages=[f"{DS}/business/industries"], rss=[f"{DS}/business/industries/rss.xml"],
+                    prefix=r"^/business/industries/")),
         sec("ds-agriculture", "Agriculture", "কৃষি", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/agriculture"], prefix=r"^/business/agriculture/")),
+            en=dict(pages=[f"{DS}/business/agriculture"], rss=[f"{DS}/business/agriculture/rss.xml"],
+                    prefix=r"^/business/agriculture/")),
         sec("ds-startups", "Startups", "স্টার্টআপ", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/startups"], prefix=r"^/business/startups/")),
+            en=dict(pages=[f"{DS}/business/startups"], rss=[f"{DS}/business/startups/rss.xml"],
+                    prefix=r"^/business/startups/")),
     ]),
     dict(id="bb", group="bd", name="Bonik Barta", name_bn="বণিক বার্তা", sections=[
         sec("bb-latest", "Latest", "সর্বশেষ",
@@ -132,7 +138,7 @@ OUTLETS = [
     ]),
     dict(id="guardian", group="intl", name="The Guardian", name_bn="দ্য গার্ডিয়ান", sections=[
         sec("guardian-business", "Business", "ব্যবসা",
-            en=dict(rss=["https://www.theguardian.com/uk/business/rss"]), bn=dict(translate=True)),
+            en=dict(guardian="business"), bn=dict(translate=True)),
     ]),
     dict(id="cnbc", group="intl", name="CNBC", name_bn="সিএনবিসি", sections=[
         sec("cnbc-economy", "Economy", "অর্থনীতি",
@@ -262,9 +268,39 @@ def bb_items(src):
     return [{"title": "", "link": u, "when": w} for u, w in rows]
 
 
+def guardian_items(section):
+    """The Guardian's open content API. Needs a free developer key in the GUARDIAN_API_KEY secret."""
+    key = os.environ.get("GUARDIAN_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("no GUARDIAN_API_KEY secret set")
+    url = (f"https://content.guardianapis.com/search?section={section}&order-by=newest&page-size=20"
+           f"&show-fields=headline,bodyText&api-key={key}")
+    data = json.loads(get(url))
+    items = []
+    for r in data.get("response", {}).get("results", []):
+        f = r.get("fields", {})
+        body = re.sub(r"\s+", " ", f.get("bodyText", "")).strip()
+        sentences, out, total = re.split(r"(?<=[.!?])\s+", body), [], 0
+        for snt in sentences:
+            if total + len(snt) > 5500:
+                break
+            out.append(snt)
+            total += len(snt)
+        paras = [" ".join(out[i:i + 4]) for i in range(0, len(out), 4)]
+        items.append({"title": clean(f.get("headline") or r.get("webTitle", "")), "link": r.get("webUrl", ""),
+                      "when": parse_time(r.get("webPublicationDate")), "body": "\n".join(paras)})
+    return items
+
+
 def candidates(src):
     """Newest / most prominent first, de-duplicated, filtered to the section."""
     page_items, rss_items, errors = [], [], []
+    if src.get("guardian"):
+        try:
+            return guardian_items(src["guardian"])
+        except Exception as e:
+            print(f"  ! guardian api: {e}")
+            return []
     if src.get("bb"):
         try:
             page_items = bb_items(src)

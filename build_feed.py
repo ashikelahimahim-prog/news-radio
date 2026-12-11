@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# NEWS RADIO VERSION 3 (11 Dec 2026)
 """Build one section in both languages:  python build_feed.py <section-id>
 Writes out/<id>/feed.json and only the audio that is new: out/<id>/audio/<lang>/<key>.mp3"""
 
@@ -30,31 +31,64 @@ def briefing(titles, lang, outlet, section, has_stories):
     return "\n".join(lines)
 
 
+BACKUP_DAYS = 7   # quiet sections: fall back to the newest stories of the past week, clearly dated
+
+
 def collect(src, section, now):
-    """Fresh stories from one edition: [{'title','link','body','when'}], newest/most prominent first."""
+    """Returns (stories, stale, n_candidates). Stories are newest / most prominent first.
+    stale=True means nothing was published within the section's window, so the newest
+    stories of the past week are used instead (each one shows its date in the app)."""
     cands = nr.candidates(src)
     print(f"  {len(cands)} candidates")
     limit = now - timedelta(hours=section["max_age"])
-    fresh, tried = [], 0
+    oldest = now - timedelta(days=BACKUP_DAYS)
+    want = max(section["stories"], HEADLINES)
+    fresh, backup, tried = [], [], 0
+
+    def read(c):
+        if c.get("body") is not None:                 # API sources include the text
+            return {"title": c["title"], "body": c["body"], "when": c["when"]}
+        return nr.fetch_article(c["link"])
+
     for c in cands:
-        if len(fresh) >= max(section["stories"], HEADLINES) or tried >= section["stories"] * 3 + 6:
+        if len(fresh) >= want or tried >= section["stories"] * 3 + 6:
             break
-        if c["when"] and c["when"] < limit:          # known to be old: skip without fetching
+        if c["when"] and c["when"] < limit:            # known to be old from the feed: don't fetch yet
+            if c["when"] >= oldest:
+                backup.append((c, None))
             continue
         tried += 1
-        a = nr.fetch_article(c["link"])
+        a = read(c)
         when = a["when"] or c["when"]
-        if when and when < limit:
-            print(f"  – old ({when:%d %b %H:%M}): {(a['title'] or c['title'])[:60]}")
-            continue
-        if when and when > now + timedelta(hours=2):   # bad clock / wrong field
+        if when and when > now + timedelta(hours=2):   # wrong field / clock
             when = None
         title = a["title"] or c["title"]
         if not title:
             continue
-        fresh.append({"title": title, "link": c["link"], "body": a["body"], "when": when})
+        story = {"title": title, "link": c["link"], "body": a["body"], "when": when}
+        if when and when < limit:
+            print(f"  – older than {section['max_age']} h ({when:%d %b %H:%M}): {title[:60]}")
+            if when >= oldest:
+                backup.append((c, story))
+            continue
+        fresh.append(story)
         print(f"  ✓ {title[:70]}")
-    return fresh
+
+    if fresh or not backup:
+        return fresh, False, len(cands)
+
+    print(f"  nothing within {section['max_age']} h — using the newest stories of the past {BACKUP_DAYS} days")
+    backup.sort(key=lambda b: (b[1] or {}).get("when") or b[0]["when"], reverse=True)
+    out = []
+    for c, story in backup[:section["stories"] + 3]:
+        if story is None:
+            a = read(c)
+            story = {"title": a["title"] or c["title"], "link": c["link"], "body": a["body"],
+                     "when": a["when"] or c["when"]}
+        if story["title"] and story["when"] and story["when"] >= oldest:
+            out.append(story)
+            print(f"  ~ {story['when']:%d %b}: {story['title'][:60]}")
+    return out, bool(out), len(cands)
 
 
 def build(sid):
@@ -66,13 +100,17 @@ def build(sid):
     os.makedirs(out)
     print(f"== {sid}")
 
-    stories_by_lang, notes = {}, {}
+    if (section.get("en") or {}).get("guardian") and not os.environ.get("GUARDIAN_API_KEY", "").strip():
+        print("Skipped: add a free Guardian API key as the GUARDIAN_API_KEY repository secret to enable this section.")
+        return
+    stories_by_lang, notes, stale, found = {}, {}, {}, 0
     for lang in ("en", "bn"):
         src = section.get(lang)
         if not src or src.get("translate"):
             continue
         print(f"-- {lang}")
-        stories_by_lang[lang] = collect(src, section, now)
+        stories_by_lang[lang], stale[lang], n = collect(src, section, now)
+        found += n
 
     # International outlets: Bangla is machine-translated from the English edition
     bn = section.get("bn") or {}
@@ -86,6 +124,7 @@ def build(sid):
                 tr.append(dict(s, title=t, body=b))
         stories_by_lang["bn"] = tr
         notes["bn"] = "mt"
+        stale["bn"] = stale.get("en", False)
 
     langs, jobs = {}, []
     for lang in ("en", "bn"):
@@ -113,10 +152,13 @@ def build(sid):
         langs[lang] = {"items": items}
         if lang in notes:
             langs[lang]["note"] = notes[lang]
+        if stale.get(lang):
+            langs[lang]["stale"] = True
         print(f"  {lang}: {len(full)} full stories, {len(heads)} headlines")
 
-    if not any(v and v["items"] for v in langs.values()):
-        sys.exit("Nothing fresh in either edition — keeping the previous version.")
+    if not found:
+        sys.exit("The source returned no stories at all — it may have changed or blocked us. "
+                 "Keeping the previous version.")
 
     print(f"  voicing {len(jobs)} new tracks (others reused)")
     nr.synthesize_many(jobs)

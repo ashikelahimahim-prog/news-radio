@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- NEWS RADIO VERSION 3 (11 Dec 2026) -->
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -63,6 +64,7 @@ h1 i{display:inline-block;width:10px;height:10px;border-radius:50%;background:va
 #save{background:var(--acc);color:#fff}#cancel{background:var(--line)}
 .all{width:100%;padding:15px;border:0;border-radius:14px;background:var(--acc);color:#fff;font-weight:700;font-size:17px;margin:16px 0 6px;min-height:52px}
 .empty{color:var(--mute);padding:24px 4px;text-align:center}
+.note{list-style:none;background:var(--card);border-left:3px solid var(--warn);border-radius:8px;padding:10px 12px;margin:6px 0 4px;font-size:14px;color:var(--mute)}
 ol.list{list-style:none;margin:0;padding:0}
 .tr{display:flex;gap:12px;align-items:flex-start;padding:13px 4px;border-bottom:1px solid var(--line);cursor:pointer}
 .tr .n{flex:none;width:34px;height:34px;border-radius:50%;background:var(--card);display:grid;place-items:center;font-size:13px;font-weight:700;color:var(--mute)}
@@ -137,11 +139,11 @@ const BN='০১২৩৪৫৬৭৮৯',bnum=n=>String(n).replace(/\d/g,d=>BN[
 const S={
  en:{sub:'Latest news, read aloud. Pick a source.',load:'Loading sources…',back:'← All sources',ref:'↻ Refresh',all:'▶ Play all',
   cont:'Continue listening',min:'min',read:'read',never:'Not ready yet',upd:'Updated ',none:'Nothing here yet. Tap Refresh to prepare this source.',
-  idle:'Pick a source to start',orig:'(original language)',brief:'Headline briefing',mt:'machine translated',only:'Bangla only',noed:'The English edition has no such section.',sw:'Listen in Bangla',empty:h=>'No new stories in the last '+h+' hours. Check back later.',subs:'Sections',
+  idle:'Pick a source to start',orig:'(original language)',brief:'Headline briefing',mt:'machine translated',only:'Bangla only',noed:'The English edition has no such section.',sw:'Listen in Bangla',empty:h=>'No new stories in the last '+h+' hours. Check back later.',subs:'Sections',quiet:'Quiet · older news',stale:h=>'Nothing new in the last '+h+' hours — these are the newest stories from the past week.',
   ago:m=>m<1?'just now':m<60?m+' min ago':m<1440?Math.floor(m/60)+' h ago':Math.floor(m/1440)+' d ago'},
  bn:{sub:'সর্বশেষ খবর, পড়ে শোনানো হবে। একটি উৎস বেছে নিন।',load:'লোড হচ্ছে…',back:'← সব উৎস',ref:'↻ রিফ্রেশ',all:'▶ সব শুনুন',
   cont:'আবার শুনুন',min:'মিনিট',read:'পড়ুন',never:'প্রস্তুত নয়',upd:'হালনাগাদ ',none:'এখনো কিছু নেই। প্রস্তুত করতে রিফ্রেশ চাপুন।',
-  idle:'শুনতে একটি উৎস বাছুন',orig:'(মূল ভাষায়)',brief:'শিরোনাম সংক্ষেপ',mt:'যন্ত্রানুবাদ',only:'শুধু ইংরেজি',noed:'বাংলা সংস্করণে এই বিভাগ নেই।',sw:'ইংরেজিতে শুনুন',empty:h=>'গত '+bnum(h)+' ঘণ্টায় নতুন খবর নেই। পরে দেখুন।',subs:'বিভাগ',
+  idle:'শুনতে একটি উৎস বাছুন',orig:'(মূল ভাষায়)',brief:'শিরোনাম সংক্ষেপ',mt:'যন্ত্রানুবাদ',only:'শুধু ইংরেজি',noed:'বাংলা সংস্করণে এই বিভাগ নেই।',sw:'ইংরেজিতে শুনুন',empty:h=>'গত '+bnum(h)+' ঘণ্টায় নতুন খবর নেই। পরে দেখুন।',subs:'বিভাগ',quiet:'নতুন নেই · পুরনো খবর',stale:h=>'গত '+bnum(h)+' ঘণ্টায় নতুন খবর নেই — গত এক সপ্তাহের সর্বশেষ খবর দেখানো হচ্ছে।',
   ago:m=>m<1?'এইমাত্র':m<60?bnum(m)+' মিনিট আগে':m<1440?bnum(Math.floor(m/60))+' ঘণ্টা আগে':bnum(Math.floor(m/1440))+' দিন আগে'}
 };
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};
@@ -171,6 +173,7 @@ function chip(f,cls){
  const b=el('button',(cls||'chip')+(q.id===f.id?' on':'')+(has?'':' off'));b.appendChild(el('b',null,nm(f,'name')));
  const s=el('small');
  if(!has){s.append(T().only)}
+ else if(has.s){s.append(el('i',''),T().quiet)}
  else{const m=mins(f.updated);s.append(el('i',m==null?'':m<90?'f':m<360?'s':''),m==null?T().never:T().ago(m))}
  b.appendChild(s);b.onclick=()=>{location.hash=f.id};return b;
 }
@@ -201,6 +204,7 @@ function renderFeed(){
  if(!I.f.langs[lang]||L===null){const e=el('li','empty',T().noed+' ');const b=el('button','sw',T().sw);b.onclick=()=>setLang(lang==='en'?'bn':'en');e.appendChild(b);ol.appendChild(e);return}
  if(!d){ol.appendChild(el('li','empty',T().none));return}
  if(!L||!L.items.length){ol.appendChild(el('li','empty',T().empty(d.max_age||24)));return}
+ if(L.stale)ol.appendChild(el('li','note',T().stale(d.max_age||24)));
  tracks(id).forEach((t,i)=>{
   const on=q.id===id&&q.lang===lang&&q.i===i;const r=el('li','tr'+(on?' on':''));
   r.appendChild(el('span','n',t.k==='brief'?'★':(lang==='bn'?bnum(i):String(i))));

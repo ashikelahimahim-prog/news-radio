@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# NEWS RADIO VERSION 3 (11 Dec 2026)
 """Merge freshly built sections into the site and write catalog.json.
     python publish.py <downloaded-artifacts-dir> <site-dir>      (run from the repo folder)"""
 
@@ -67,7 +68,7 @@ def main(dl, site):
                         continue
                     l = (fd.get("langs") or {}).get(lang)
                     langs[lang] = {"n": len([i for i in (l or {}).get("items", []) if i["k"] == "story"]),
-                                   "h": bool(l and l.get("items"))}
+                                   "h": bool(l and l.get("items")), "s": bool(l and l.get("stale"))}
                 secs.append({"id": s["id"], "name": s["name"], "name_bn": s["name_bn"],
                              "parent": s["parent"], "updated": fd.get("updated"), "langs": langs})
             outlets.append({"id": o["id"], "name": o["name"], "name_bn": o["name_bn"], "sections": secs})
