@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# NEWS RADIO VERSION 3 (11 Dec 2026)
+# NEWS RADIO VERSION 3.1 (11 Dec 2026)
 """
 News Radio core: source map, fetching, freshness checks, full-article extraction, voice.
 
@@ -113,9 +113,6 @@ OUTLETS = [
         sec("ds-agriculture", "Agriculture", "কৃষি", parent="ds-business", stories=3, max_age=72,
             en=dict(pages=[f"{DS}/business/agriculture"], rss=[f"{DS}/business/agriculture/rss.xml"],
                     prefix=r"^/business/agriculture/")),
-        sec("ds-startups", "Startups", "স্টার্টআপ", parent="ds-business", stories=3, max_age=72,
-            en=dict(pages=[f"{DS}/business/startups"], rss=[f"{DS}/business/startups/rss.xml"],
-                    prefix=r"^/business/startups/")),
     ]),
     dict(id="bb", group="bd", name="Bonik Barta", name_bn="বণিক বার্তা", sections=[
         sec("bb-latest", "Latest", "সর্বশেষ",
