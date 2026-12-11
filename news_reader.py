@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """
-News Radio core: sources, fetching, full-article extraction, EN<->BN translation, voice.
+News Radio core: source map, fetching, freshness checks, full-article extraction, voice.
 
-Local use (optional):
-    python news_reader.py tbs-economy        # build one feed into out/tbs-economy
-    python news_reader.py --list             # list feed ids
+Each section has an English source and a Bangla source taken from the outlet's own
+edition. Nothing is translated for Bangladeshi outlets. International outlets have
+no Bangla edition, so their Bangla audio is machine translated and labelled.
+
+    python news_reader.py --list            # section ids
+    python news_reader.py --matrix [id|all] # JSON list for the workflow
 """
 
 import asyncio
+import hashlib
 import html
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -25,67 +33,122 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9,bn;q=0.8"}
 TIMEOUT = 25
 
-# ───────────────────────────── Catalogue ─────────────────────────────
+# ─────────────────────────────── Source map ───────────────────────────────
 
-GROUPS = [("bd", "Bangladesh", "বাংলাদেশ"), ("intl", "International", "আন্তর্জাতিক")]
+TBS, DS, DSB = "https://www.tbsnews.net", "https://www.thedailystar.net", "https://bangla.thedailystar.net"
+BBN, BBE = "https://bonikbarta.com", "https://en.bonikbarta.com"
+BB_PATH = {BBN: "00000000010000000001", BBE: "00000000010000000002"}
 
-OUTLETS = [  # group, id, name, name_bn
-    ("bd", "tbs", "The Business Standard", "দ্য বিজনেস স্ট্যান্ডার্ড"),
-    ("bd", "dstar", "The Daily Star", "দ্য ডেইলি স্টার"),
-    ("bd", "bb", "Bonik Barta", "বণিক বার্তা"),
-    ("intl", "bbc", "BBC", "বিবিসি"),
-    ("intl", "guardian", "The Guardian", "দ্য গার্ডিয়ান"),
-    ("intl", "cnbc", "CNBC", "সিএনবিসি"),
+
+def sec(id, name, name_bn, en=None, bn=None, parent=None, stories=5, max_age=24):
+    return dict(id=id, name=name, name_bn=name_bn, en=en, bn=bn, parent=parent,
+                stories=stories, max_age=max_age)
+
+
+def tbs_sub(slug, name, name_bn):
+    return sec(f"tbs-{slug}", name, name_bn, parent="tbs-economy", stories=3, max_age=72,
+               en=dict(pages=[f"{TBS}/economy/{slug}"], rss=[f"{TBS}/economy/{slug}/rss.xml"],
+                       prefix=rf"^/economy/{slug}/"))
+
+
+def bb_cat(slug, name, name_bn):
+    return sec(f"bb-{slug}", name, name_bn, parent="bb-economy", stories=3, max_age=72,
+               bn=dict(bb=BBN, cats=[slug]))
+
+
+OUTLETS = [
+    dict(id="tbs", group="bd", name="The Business Standard", name_bn="দ্য বিজনেস স্ট্যান্ডার্ড", sections=[
+        sec("tbs-latest", "Latest", "সর্বশেষ",
+            en=dict(pages=[f"{TBS}/"], rss=[f"{TBS}/top-news/rss.xml"], order="page"),
+            bn=dict(pages=[f"{TBS}/bangla"], prefix=r"^/bangla/", order="page")),
+        sec("tbs-bangladesh", "Bangladesh", "বাংলাদেশ",
+            en=dict(pages=[f"{TBS}/bangladesh"], rss=[f"{TBS}/bangladesh/rss.xml"], prefix=r"^/bangladesh/"),
+            bn=dict(pages=[f"{TBS}/bangla/bangladesh"], prefix=r"^/bangla/bangladesh/")),
+        sec("tbs-economy", "Economy", "অর্থনীতি",
+            en=dict(pages=[f"{TBS}/economy"], rss=[f"{TBS}/economy/rss.xml"], prefix=r"^/economy/"),
+            bn=dict(pages=[f"{TBS}/bangla/Economy"], prefix=r"^/bangla/economy/")),
+        tbs_sub("banking", "Banking", "ব্যাংকিং"),
+        tbs_sub("stocks", "Stocks", "শেয়ারবাজার"),
+        tbs_sub("industry", "Industry", "শিল্প"),
+        tbs_sub("rmg", "RMG", "তৈরি পোশাক"),
+        tbs_sub("energy", "Energy", "জ্বালানি"),
+        tbs_sub("bazaar", "Bazaar", "বাজার"),
+        tbs_sub("corporates", "Corporates", "কর্পোরেট"),
+        tbs_sub("aviation", "Aviation", "এভিয়েশন"),
+    ]),
+    dict(id="dstar", group="bd", name="The Daily Star", name_bn="দ্য ডেইলি স্টার", sections=[
+        sec("ds-top", "Top news", "শীর্ষ সংবাদ",
+            en=dict(pages=[f"{DS}/"], rss=[f"{DS}/top-news/rss.xml"], order="page"),
+            bn=dict(pages=[f"{DSB}/"], order="page")),
+        sec("ds-bangladesh", "Bangladesh", "বাংলাদেশ",
+            en=dict(pages=[f"{DS}/news/bangladesh"], prefix=r"^/news/bangladesh/"),
+            bn=dict(pages=[f"{DSB}/news/bangladesh"], prefix=r"^/news/bangladesh/")),
+        sec("ds-opinion", "Opinion", "মতামত", max_age=48,
+            en=dict(pages=[f"{DS}/opinion"], prefix=r"^/opinion/"),
+            bn=dict(pages=[f"{DSB}/opinion/views"], prefix=r"^/opinion/")),
+        sec("ds-business", "Business", "বাণিজ্য",
+            en=dict(pages=[f"{DS}/business"], rss=[f"{DS}/business/rss.xml"], prefix=r"^/business/"),
+            bn=dict(pages=[f"{DSB}/business"], prefix=r"^/(business|economy)/")),
+        sec("ds-economy", "Economy", "অর্থনীতি", parent="ds-business", stories=4, max_age=48,
+            en=dict(pages=[f"{DS}/business/economy"], rss=[f"{DS}/business/economy/rss.xml"],
+                    prefix=r"^/business/economy/"),
+            bn=dict(pages=[f"{DSB}/economy"], prefix=r"^/economy/")),
+        sec("ds-banks", "Banks", "ব্যাংক", parent="ds-business", stories=3, max_age=72,
+            en=dict(pages=[f"{DS}/business/economy/banks"], prefix=r"^/business/economy/banks/"),
+            bn=dict(pages=[f"{DSB}/economy/bank", f"{DSB}/economy", f"{DSB}/business"],
+                    prefix=r"^/economy/bank/")),
+        sec("ds-stocks", "Share market", "শেয়ারবাজার", parent="ds-business", stories=3, max_age=72,
+            bn=dict(pages=[f"{DSB}/economy/share-market", f"{DSB}/economy", f"{DSB}/business"],
+                    prefix=r"^/economy/share-market/")),
+        sec("ds-global", "Global economy", "বিশ্ব অর্থনীতি", parent="ds-business", stories=3, max_age=72,
+            en=dict(pages=[f"{DS}/business/global-economy"], prefix=r"^/business/global-economy/"),
+            bn=dict(pages=[f"{DSB}/business/world-economy", f"{DSB}/business"],
+                    prefix=r"^/business/world-economy/")),
+        sec("ds-industries", "Industries", "শিল্প", parent="ds-business", stories=3, max_age=72,
+            en=dict(pages=[f"{DS}/business/industries"], prefix=r"^/business/industries/")),
+        sec("ds-agriculture", "Agriculture", "কৃষি", parent="ds-business", stories=3, max_age=72,
+            en=dict(pages=[f"{DS}/business/agriculture"], prefix=r"^/business/agriculture/")),
+        sec("ds-startups", "Startups", "স্টার্টআপ", parent="ds-business", stories=3, max_age=72,
+            en=dict(pages=[f"{DS}/business/startups"], prefix=r"^/business/startups/")),
+    ]),
+    dict(id="bb", group="bd", name="Bonik Barta", name_bn="বণিক বার্তা", sections=[
+        sec("bb-latest", "Latest", "সর্বশেষ",
+            en=dict(bb=BBE, skip=["sports", "entertainment", "lifestyle"]),
+            bn=dict(bb=BBN, skip=["sports", "entertainment", "lifestyle"])),
+        sec("bb-economy", "Economy & business", "অর্থনীতি ও বাণিজ্য",
+            en=dict(bb=BBE, segs=["business", "economy"]),
+            bn=dict(bb=BBN, segs=["economy"])),
+        bb_cat("bank", "Banks", "ব্যাংক"),
+        bb_cat("share-market", "Share market", "শেয়ারবাজার"),
+        bb_cat("industry-commerce", "Industry & commerce", "শিল্প-বাণিজ্য"),
+        bb_cat("corporate", "Corporate", "কর্পোরেট"),
+        bb_cat("commodity-market", "Commodity market", "পণ্যবাজার"),
+        bb_cat("international-business", "International business", "আন্তর্জাতিক বাণিজ্য"),
+        bb_cat("agriculture", "Agriculture", "কৃষি"),
+    ]),
+    dict(id="bbc", group="intl", name="BBC", name_bn="বিবিসি", sections=[
+        sec("bbc-business", "Business", "ব্যবসা",
+            en=dict(rss=["https://feeds.bbci.co.uk/news/business/rss.xml"]), bn=dict(translate=True)),
+    ]),
+    dict(id="guardian", group="intl", name="The Guardian", name_bn="দ্য গার্ডিয়ান", sections=[
+        sec("guardian-business", "Business", "ব্যবসা",
+            en=dict(rss=["https://www.theguardian.com/uk/business/rss"]), bn=dict(translate=True)),
+    ]),
+    dict(id="cnbc", group="intl", name="CNBC", name_bn="সিএনবিসি", sections=[
+        sec("cnbc-economy", "Economy", "অর্থনীতি",
+            en=dict(rss=["https://www.cnbc.com/id/20910258/device/rss/rss.html"]), bn=dict(translate=True)),
+    ]),
 ]
-
-SECTIONS = {
-    "top": ("Top news", "শীর্ষ সংবাদ"),
-    "economy": ("Economy", "অর্থনীতি"),
-    "business": ("Business", "ব্যবসা-বাণিজ্য"),
-}
-
-TBS, DS = "https://www.tbsnews.net", "https://www.thedailystar.net"
-FEEDS = {
-    "tbs-top": dict(outlet="tbs", section="top", lang="en",
-                    rss=[f"{TBS}/top-news/rss.xml"], page=f"{TBS}/", gnews="site:tbsnews.net"),
-    "tbs-economy": dict(outlet="tbs", section="economy", lang="en",
-                        rss=[f"{TBS}/economy/rss.xml"], page=f"{TBS}/economy",
-                        gnews="site:tbsnews.net/economy"),
-    "tbs-business": dict(outlet="tbs", section="business", lang="en", merge=True,
-                         rss=[f"{TBS}/economy/industry/rss.xml", f"{TBS}/economy/banking/rss.xml",
-                              f"{TBS}/economy/stocks/rss.xml"],
-                         page=f"{TBS}/economy/industry", gnews="site:tbsnews.net/economy"),
-    "dstar-top": dict(outlet="dstar", section="top", lang="en",
-                      rss=[f"{DS}/top-news/rss.xml"], page=f"{DS}/", gnews="site:thedailystar.net"),
-    "dstar-economy": dict(outlet="dstar", section="economy", lang="en",
-                          rss=[f"{DS}/business/economy/rss.xml"], page=f"{DS}/business/economy",
-                          gnews="site:thedailystar.net/business/economy"),
-    "dstar-business": dict(outlet="dstar", section="business", lang="en",
-                           rss=[f"{DS}/business/rss.xml"], page=f"{DS}/business",
-                           gnews="site:thedailystar.net/business"),
-    "bb-top": dict(outlet="bb", section="top", lang="bn", method="bb", gnews="site:bonikbarta.com"),
-    "bb-economy": dict(outlet="bb", section="economy", lang="bn", method="bb",
-                       gnews="site:bonikbarta.com/economy"),
-    "bb-business": dict(outlet="bb", section="business", lang="bn", method="bb",
-                        gnews="site:bonikbarta.com/economy"),
-    "bbc-business": dict(outlet="bbc", section="business", lang="en",
-                         rss=["https://feeds.bbci.co.uk/news/business/rss.xml"],
-                         page="https://www.bbc.com/business", gnews="site:bbc.com/news business"),
-    "guardian-business": dict(outlet="guardian", section="business", lang="en",
-                              rss=["https://www.theguardian.com/uk/business/rss"],
-                              page="https://www.theguardian.com/uk/business",
-                              gnews="site:theguardian.com/business"),
-    "cnbc-economy": dict(outlet="cnbc", section="economy", lang="en",
-                         rss=["https://www.cnbc.com/id/20910258/device/rss/rss.html"],
-                         page="https://www.cnbc.com/economy/", gnews="site:cnbc.com economy"),
-}
+GROUPS = [("bd", "Bangladesh", "বাংলাদেশ"), ("intl", "International", "আন্তর্জাতিক")]
+SECTIONS = {s["id"]: dict(s, outlet=o["id"]) for o in OUTLETS for s in o["sections"]}
 
 VOICES = {"en": "en-GB-SoniaNeural", "bn": "bn-BD-NabanitaNeural"}
-SKIP_URL = re.compile(r"/(videos?|live|av|audio|podcasts?|gallery|galleries|pictures?|"
-                      r"in-pictures|newsletters?|crossword)s?/", re.I)
+SKIP_URL = re.compile(r"/(videos?|live|av|audio|podcasts?|gallery|galleries|pictures?|in-pictures|"
+                      r"photos?|photo-feature|multimedia|star-multimedia|newsletters?|crossword|"
+                      r"tags?|topics?|author|search|job|jobs)(/|$)", re.I)
 
 
-# ───────────────────────────── Fetching ──────────────────────────────
+# ─────────────────────────────── Fetching ────────────────────────────────
 
 def get(url, tries=2):
     last = None
@@ -105,176 +168,197 @@ def clean(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _ts(s):
+def norm(url):
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}"
+
+
+def parse_time(s):
+    """ISO 8601 / RFC 822 → aware datetime, or None."""
+    if not s:
+        return None
+    s = s.strip()
     try:
-        return parsedate_to_datetime(s).timestamp()
-    except Exception:
-        return 0
+        d = datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        try:
+            d = parsedate_to_datetime(s)
+        except Exception:
+            return None
+    return d if d.tzinfo else d.replace(tzinfo=DHAKA)
 
 
-def parse_rss(xml_bytes, strip_suffix=None):
+def art_id(url):
+    m = re.search(r"(\d{5,})/?$", urlparse(url).path)
+    return int(m.group(1)) if m else None
+
+
+def parse_rss(xml_bytes):
     root = ET.fromstring(xml_bytes)
     items = []
     for it in root.iter("item"):
         t_el = it.find("title")
         title = clean("".join(t_el.itertext())) if t_el is not None else ""
         link = (it.findtext("link") or "").strip()
-        if not link and t_el is not None:        # Daily Star puts <a href> inside <title>
+        if not link and t_el is not None:            # Daily Star puts <a href> inside <title>
             a = t_el.find("a")
             link = a.get("href", "") if a is not None else ""
-        if strip_suffix:
-            title = re.sub(rf"\s*[-–|]\s*{re.escape(strip_suffix)}\s*$", "", title, flags=re.I)
         if title and link:
-            items.append({"title": title, "link": link, "ts": _ts(it.findtext("pubDate") or "")})
+            items.append({"title": title, "link": link, "when": parse_time(it.findtext("pubDate"))})
     return items
 
 
 def scrape_links(page_url):
-    """Generic fallback: article-looking links on a section page."""
+    """Article links in page order (top of the page first)."""
     host = urlparse(page_url).netloc
     page = get(page_url).decode("utf-8", "ignore")
-    seen, items = set(), []
-    for href, inner in re.findall(r'<a[^>]+href="([^"#]+)"[^>]*>(.*?)</a>', page, re.S | re.I):
+    page = re.sub(r"<(nav|footer)\b.*?</\1>", " ", page, flags=re.S | re.I)
+    items = []
+    for href, inner in re.findall(r'<a\b[^>]*?href="([^"#]+)"[^>]*>(.*?)</a>', page, re.S | re.I):
         url = urljoin(page_url, href)
         p = urlparse(url)
-        if p.netloc != host or url in seen:
+        if p.netloc != host:
             continue
-        if not re.search(r"(\d{5,}|/[A-Za-z0-9]{12,20}$)", p.path):
+        path = p.path.rstrip("/")
+        if not (re.search(r"\d{5,}$", path) or re.search(r"/[A-Za-z0-9]{12,20}$", path)):
             continue
-        title = clean(inner)
-        if len(title) < 20:
-            continue
-        seen.add(url)
-        items.append({"title": title, "link": url, "ts": 0})
+        items.append({"title": clean(inner), "link": url, "when": None})
     return items
 
 
-def google_news(query, lang):
-    loc = "hl=bn&gl=BD&ceid=BD:bn" if lang == "bn" else "hl=en-US&gl=US&ceid=US:en"
-    url = f"https://news.google.com/rss/search?q={quote('when:1d ' + query)}&{loc}"
-    items = parse_rss(get(url))
-    for i in items:
-        i["title"] = re.sub(r"\s+[-–]\s+[^-–]{2,40}$", "", i["title"])
-    return items
+# Bonik Barta: pages are built in the browser, so use its news sitemaps + category pages
+_BB_ART = re.compile(r'href="(?:https://(?:en\.)?bonikbarta\.com)?(/[a-z\-]+/[A-Za-z0-9]{12,20})/?"')
 
 
-# ── Bonik Barta: no RSS; uses its daily news sitemap + category pages ──
-
-BB = "https://bonikbarta.com"
-BB_BUSINESS = ["corporate", "bank", "share-market", "industry-commerce",
-               "commodity-market", "international-business", "entrepreneur"]
-_BB_ART = re.compile(r'href="(?:https://bonikbarta\.com)?(/[a-z\-]+/[A-Za-z0-9]{12,20})"')
-
-
-def _bb_sitemap():
-    entries = []
+def bb_items(src):
+    host = src["bb"]
     today = datetime.now(DHAKA).date()
-    for d in (today, today - timedelta(days=1)):
-        url = f"{BB}/sitemaps/sitemap-news-{d.isoformat()}.xml?path=00000000010000000001"
+    recent = {}
+    for d in (today, today - timedelta(days=1), today - timedelta(days=2)):
+        url = f"{host}/sitemaps/sitemap-news-{d.isoformat()}.xml?path={BB_PATH[host]}"
         try:
             xml = get(url).decode("utf-8", "ignore")
         except Exception:
             continue
-        for loc, mod in re.findall(r"<loc>(.*?)</loc>\s*<lastmod>(.*?)</lastmod>", xml, re.S):
-            entries.append((loc.strip(), mod.strip()))
-    entries.sort(key=lambda e: e[1], reverse=True)
-    out, seen = [], set()
-    for loc, mod in entries:
-        if loc not in seen:
-            seen.add(loc)
-            out.append(loc)
-    return out
-
-
-def _bb_category(slugs):
-    links = []
-    for s in slugs:
-        try:
-            page = get(f"{BB}/categories/{s}").decode("utf-8", "ignore")
-        except Exception:
-            continue
-        for path in _BB_ART.findall(page):
-            if BB + path not in links:
-                links.append(BB + path)
-    return links
-
-
-def bb_items(section):
-    recent = _bb_sitemap()
+        for loc, mod in re.findall(r"<loc>\s*(.*?)\s*</loc>\s*<lastmod>\s*(.*?)\s*</lastmod>", xml, re.S):
+            recent[norm(loc)] = parse_time(mod)
     seg = lambda u: urlparse(u).path.strip("/").split("/")[0]
-    if section == "top":
-        front = _bb_category(["front-page"])
-        links = front or [u for u in recent if seg(u) == "bangladesh"]
-    else:
-        business = set(_bb_category(BB_BUSINESS))
-        econ = [u for u in recent if seg(u) == "economy"]
-        if section == "business":
-            links = [u for u in econ if u in business] or list(business)
-        else:
-            links = [u for u in econ if u not in business] or econ
-    return [{"title": "", "link": u, "ts": 0} for u in links]
+    if src.get("cats"):
+        links = []
+        for c in src["cats"]:
+            try:
+                page = get(f"{host}/categories/{c}").decode("utf-8", "ignore")
+            except Exception as e:
+                print(f"  ! bonik barta category {c}: {e}")
+                continue
+            for path in _BB_ART.findall(page):
+                u = host + path
+                if u not in links:
+                    links.append(u)
+        return [{"title": "", "link": u, "when": recent.get(u)} for u in links]
+    rows = [(u, w) for u, w in recent.items()
+            if (not src.get("segs") or seg(u) in src["segs"]) and seg(u) not in src.get("skip", [])]
+    rows.sort(key=lambda r: r[1] or datetime.min.replace(tzinfo=DHAKA), reverse=True)
+    return [{"title": "", "link": u, "when": w} for u, w in rows]
 
 
-def fetch_items(cfg):
-    """Newest-first candidate stories for a feed, with fallbacks."""
-    items, errors = [], []
-    if cfg.get("method") == "bb":
+def candidates(src):
+    """Newest / most prominent first, de-duplicated, filtered to the section."""
+    page_items, rss_items, errors = [], [], []
+    if src.get("bb"):
         try:
-            items = bb_items(cfg["section"])
+            page_items = bb_items(src)
         except Exception as e:
             errors.append(f"bonik barta: {e}")
-    for url in cfg.get("rss", []):
+    for url in src.get("pages", []):
         try:
-            items += parse_rss(get(url))
-            if not cfg.get("merge"):
-                break
+            page_items += scrape_links(url)
         except Exception as e:
             errors.append(f"{url}: {e}")
-    if cfg.get("merge"):
-        items.sort(key=lambda i: i["ts"], reverse=True)
-    if not items and cfg.get("page"):
+    for url in src.get("rss", []):
         try:
-            items = scrape_links(cfg["page"])
+            rss_items += parse_rss(get(url))
         except Exception as e:
-            errors.append(f"page: {e}")
-    if not items and cfg.get("gnews"):
-        try:
-            items = google_news(cfg["gnews"], cfg["lang"])
-        except Exception as e:
-            errors.append(f"google news: {e}")
-    seen, out = set(), []
-    for i in items:
-        if i["link"] in seen or SKIP_URL.search(urlparse(i["link"]).path):
-            continue
-        seen.add(i["link"])
-        out.append(i)
+            errors.append(f"{url}: {e}")
     for e in errors:
         print("  !", e)
+
+    when = {norm(i["link"]): i["when"] for i in rss_items if i["when"]}
+    titles = {norm(i["link"]): i["title"] for i in rss_items}
+    pref = re.compile(src["prefix"], re.I) if src.get("prefix") else None
+    seen, out = set(), []
+    for i in page_items + rss_items:
+        key = norm(i["link"])
+        path = urlparse(key).path
+        if key in seen or SKIP_URL.search(path) or (pref and not pref.search(path + "/")):
+            continue
+        seen.add(key)
+        out.append({"title": titles.get(key) or i["title"], "link": i["link"],
+                    "when": i["when"] or when.get(key)})
+
+    if src.get("order") != "page" and not src.get("bb"):
+        # Section pages: newest first. Article ids on TBS/Daily Star rise over time.
+        def key(i):
+            if i["when"]:
+                return (1, i["when"].timestamp())
+            aid = art_id(i["link"])
+            return (0, aid or 0)
+        if all(art_id(i["link"]) for i in out):
+            out.sort(key=lambda i: art_id(i["link"]), reverse=True)
+        else:
+            out.sort(key=key, reverse=True)
     return out
 
 
-# ─────────────────────────── Full articles ───────────────────────────
+# ───────────────────────────── Full articles ─────────────────────────────
 
 _JUNK = re.compile(r"^(Photo|Photos|File photo|Image|Infographic|Read more|Also read|Read also|"
                    r"Follow us|Subscribe|Click here|Sign up|Representational image|ছবি|আরও পড়ুন|"
-                   r"আরো পড়ুন|সংগৃহীত|প্রতীকী ছবি)\b", re.I)
+                   r"আরো পড়ুন|আরও পড়ুন|সংগৃহীত|প্রতীকী ছবি|ফাইল ছবি)\b", re.I)
+_SUFFIX = re.compile(r"\s*[|–-]\s*(The Business Standard|The Daily Star( Bangla)?|দ্য ডেইলি স্টার( বাংলা)?|"
+                     r"ডেইলি স্টার বাংলা|বণিক বার্তা|Bonik Barta|BBC News|The Guardian|CNBC|"
+                     r"টিবিএস|TBS)\s*$", re.I)
+_DATE_PATTERNS = [
+    r'<meta[^>]+(?:property|name)="(?:article:published_time|og:published_time|publish-date|'
+    r'pubdate|publishdate|date|dc\.date)"[^>]+content="([^"]+)"',
+    r'<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="(?:article:published_time|og:published_time)"',
+    r'"datePublished"\s*:\s*"([^"]+)"',
+    r'itemprop="datePublished"[^>]+(?:content|datetime)="([^"]+)"',
+    r'<time[^>]+datetime="([^"]+)"',
+]
 
 
-def fetch_article(url, max_chars=6000):
-    """Return {'title', 'body'} ('' body if it can't be read)."""
+def published(page):
+    for pat in _DATE_PATTERNS:
+        m = re.search(pat, page, re.I)
+        if m:
+            d = parse_time(m.group(1))
+            if d:
+                return d
+    try:
+        import trafilatura
+        md = trafilatura.extract_metadata(page)
+        if md and md.date:
+            return parse_time(md.date + "T12:00:00+06:00")
+    except Exception:
+        pass
+    return None
+
+
+def fetch_article(url, max_chars=5500):
+    """{'title', 'body', 'when'} — body '' if it can't be read."""
+    empty = {"title": "", "body": "", "when": None}
     if not url.startswith("https://") or "news.google.com" in url:
-        return {"title": "", "body": ""}
+        return empty
     try:
         page = get(url).decode("utf-8", "ignore")
     except Exception as e:
         print(f"  ! article fetch failed: {e}")
-        return {"title": "", "body": ""}
+        return empty
     m = (re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
          or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:title"', page)
          or re.search(r"<title>(.*?)</title>", page, re.S))
-    title = clean(m.group(1)) if m else ""
-    title = re.sub(r"\s*[|–-]\s*(The Business Standard|The Daily Star|বণিক বার্তা|Bonik Barta|"
-                   r"BBC News|The Guardian|CNBC)\s*$", "", title)
+    title = _SUFFIX.sub("", clean(m.group(1))) if m else ""
     text = ""
     try:
         import trafilatura
@@ -284,19 +368,19 @@ def fetch_article(url, max_chars=6000):
         pass
     if len(text) < 300:
         paras = [clean(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.S | re.I)]
-        text = "\n".join(p for p in paras if len(p) > 60)
+        text = "\n".join(p for p in paras if len(p) > 50)
     out, total = [], 0
     for p in (x.strip() for x in text.split("\n")):
-        if len(p) < 40 or _JUNK.match(p):
+        if len(p) < 35 or _JUNK.match(p):
             continue
         if total + len(p) > max_chars:
             break
         out.append(p)
         total += len(p)
-    return {"title": title, "body": "\n".join(out)}
+    return {"title": title, "body": "\n".join(out), "when": published(page)}
 
 
-# ──────────────────────────── Translation ────────────────────────────
+# ───────────────────── Translation (international outlets only) ─────────────────────
 
 def _gtx(text, sl, tl):
     r = requests.post("https://translate.googleapis.com/translate_a/single",
@@ -324,28 +408,7 @@ def _translate_once(text, sl, tl):
     return None
 
 
-def translate_lines(texts, sl, tl):
-    """Translate a list of short strings in one request. Falls back to originals."""
-    idx = [n for n, t in enumerate(texts) if t]
-    if not idx:
-        return list(texts)
-    joined = "\n".join(texts[n].replace("\n", " ") for n in idx)
-    res = _translate_once(joined, sl, tl)
-    out = list(texts)
-    if res:
-        parts = [p.strip() for p in res.split("\n")]
-        if len(parts) == len(idx):
-            for n, p in zip(idx, parts):
-                out[n] = p or texts[n]
-            return out
-        for n in idx:                                  # line count drifted: one by one
-            out[n] = _translate_once(texts[n], sl, tl) or texts[n]
-            time.sleep(1)
-    return out
-
-
-def translate_long(text, sl, tl, chunk=3800):
-    """Paragraph-aligned chunks. Returns None if any chunk fails."""
+def translate_long(text, sl="en", tl="bn", chunk=3800):
     chunks, cur = [], ""
     for p in text.split("\n"):
         if cur and len(cur) + len(p) + 1 > chunk:
@@ -365,24 +428,48 @@ def translate_long(text, sl, tl, chunk=3800):
     return "\n".join(out)
 
 
-# ─────────────────────────────── Voice ───────────────────────────────
+# ───────────────────────────────── Voice ─────────────────────────────────
+
+def audio_key(text, lang):
+    return hashlib.sha1(f"{VOICES[lang]}|{text}".encode()).hexdigest()[:16]
+
+
+def already_published(rel):
+    """Reuse audio from the live site when the same text was voiced before."""
+    site = os.environ.get("SITE_URL", "").rstrip("/")
+    if not site:
+        return False
+    try:
+        return requests.head(f"{site}/{rel}", timeout=10, allow_redirects=True).status_code == 200
+    except Exception:
+        return False
+
 
 async def _speak(text, lang, path, sem):
     async with sem:
+        tmp = path + ".raw.mp3"
         for attempt in range(3):
             try:
                 import edge_tts
-                await edge_tts.Communicate(text, VOICES[lang], rate="-4%").save(path)
-                return
+                await edge_tts.Communicate(text, VOICES[lang], rate="-4%").save(tmp)
+                break
             except Exception as e:
-                print(f"  ! edge-tts try {attempt + 1} ({path}): {e}")
+                print(f"  ! edge-tts try {attempt + 1}: {e}")
                 await asyncio.sleep(3 * (attempt + 1))
-        from gtts import gTTS
-        await asyncio.to_thread(lambda: gTTS(text, lang=lang).save(path))
+        else:
+            from gtts import gTTS
+            await asyncio.to_thread(lambda: gTTS(text, lang=lang).save(tmp))
+        if shutil.which("ffmpeg"):           # 32 kbps mono: clear speech, ~1/3 smaller files
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-loglevel", "error", "-y", "-i", tmp, "-ac", "1", "-b:a", "32k", path)
+            await proc.wait()
+            if proc.returncode == 0:
+                os.remove(tmp)
+                return
+        os.replace(tmp, path)
 
 
 def synthesize_many(jobs, parallel=4):
-    """jobs: [(text, lang, path)] — voiced concurrently."""
     async def run():
         sem = asyncio.Semaphore(parallel)
         await asyncio.gather(*(_speak(t, l, p, sem) for t, l, p in jobs))
@@ -390,8 +477,10 @@ def synthesize_many(jobs, parallel=4):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] == "--list":
-        print("\n".join(FEEDS))
+    if len(sys.argv) > 1 and sys.argv[1] == "--matrix":
+        want = sys.argv[2] if len(sys.argv) > 2 else "all"
+        if want != "all" and want not in SECTIONS:
+            sys.exit(f"Unknown section: {want}")
+        print(json.dumps(list(SECTIONS) if want == "all" else [want]))
     else:
-        import build_feed
-        build_feed.build(sys.argv[1])
+        print("\n".join(SECTIONS))
