@@ -41,6 +41,7 @@ jobs:
         feed: ${{ fromJSON(needs.plan.outputs.feeds) }}
     env:
       SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+      GUARDIAN_API_KEY: ${{ secrets.GUARDIAN_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,6 +55,7 @@ jobs:
           name: feed-${{ matrix.feed }}
           path: out/${{ matrix.feed }}
           retention-days: 1
+          if-no-files-found: ignore
 
   publish:
     needs: build
